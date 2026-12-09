@@ -63,6 +63,26 @@ interface DisplayMessage {
   isTestResult?: boolean
   /** 指令集列表（test 模式独有） */
   instructionSets?: InstructionSetItem[]
+  /**
+   * 本条用户消息携带的文件快照（发送那一刻从待发送 chip 拷下来的副本）。
+   *
+   * 仅存在于**当前页面内存**：后端 `chat` 表暂无附件字段、`/chat/messages` 也不回传，
+   * 因此切换会话/刷新后附件卡会消失（服务端 attachments 落地后由历史接口回填）。
+   * fileHash 为明文 64 位 hex，后续「点击预览」直接用它请求预览接口。
+   */
+  attachments?: ChatAttachment[]
+}
+
+/** 随消息发出的文件快照（与输入框的 UploadChip 解耦：chip 是草稿，本结构是已发送事实） */
+interface ChatAttachment {
+  /** 明文 file_id（64 位小写 hex）—— chat.send 的 file_ids 与后续预览都用它 */
+  fileHash: string
+  /** 展示用文件名（后端清洗后的名字） */
+  name: string
+  /** 字节数 */
+  size: number
+  /** 扩展名，不带点（docx / md） */
+  ext: string
 }
 
 /** 待发送/已上传文件 chip（已对接 POST /files/upload） */
@@ -70,6 +90,8 @@ interface UploadChip {
   id: string
   name: string
   size: number
+  /** 扩展名（后端回填，不带点） */
+  ext: string
   status: 'uploading' | 'done' | 'error'
   errorMsg?: string
   /** 上传响应下发的**加密** file_id —— 仅用于 POST /files/cancel 删除服务端暂存 */
@@ -332,7 +354,34 @@ const MessageList = memo(function MessageList({
               }`}
             >
               {msg.role === 'user' ? (
-                <span style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</span>
+                <>
+                  {/* 已随本条消息发出的文件（快照）：输入框草稿在发送成功后即清空，
+                      文件只在消息气泡里保留，避免"发完还挂在输入框上方" */}
+                  {msg.attachments && msg.attachments.length > 0 && (
+                    <div className={styles.msgAttachments}>
+                      {msg.attachments.map(att => (
+                        <div key={att.fileHash} className={styles.msgAttachment}>
+                          <span className={styles.msgAttachmentIcon}>
+                            <FileText size={14} />
+                          </span>
+                          <span className={styles.msgAttachmentBody}>
+                            <span
+                              className={styles.msgAttachmentName}
+                              title={att.name}
+                            >
+                              {att.name}
+                            </span>
+                            <span className={styles.msgAttachmentMeta}>
+                              {formatSize(att.size)}
+                              {att.ext ? ` · ${att.ext.toUpperCase()}` : ''}
+                            </span>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <span style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</span>
+                </>
               ) : msg.isTestResult && msg.instructionSets ? (
                 <TestCaseView
                   instructionSets={msg.instructionSets}
@@ -462,10 +511,37 @@ export default function Chat() {
   const [copiedId, setCopiedId] = useState<string | null>(null)
   // 文件上传：待发送文件 chips + 上传菜单开关
   const [fileChips, setFileChips] = useState<UploadChip[]>([])
+  /** 上一次生效的 selectedSessionId（用于识别"真正的会话切换"，首次挂载不算切换） */
+  const prevSelectedSessionRef = useRef<string | null | undefined>(undefined)
 
   /** 就地移除指定 chip（仅本地状态，不触发服务端清理；供上传被拒等"无服务端残留"路径使用） */
   const dropChip = useCallback((chipId: string) => {
     setFileChips(prev => prev.filter(c => c.id !== chipId))
+  }, [])
+
+  /**
+   * 把「已发送消息」里的附件快照还原成待发送 chip。
+   *
+   * 取消生成 / 断线丢失请求后调用：这一轮服务端不会留存引用，但文档本身还在暂存/归档里，
+   * 还原后可直接重问，不必重新上传。
+   * 注意：还原的 chip 不带加密 fileId → 移除时不会调 /files/cancel，服务端暂存/产物按 1h TTL 回收。
+   */
+  const restoreChips = useCallback((attachments: ChatAttachment[]) => {
+    if (attachments.length === 0) return
+    setFileChips(prev => {
+      const known = new Set(prev.map(c => c.fileHash))
+      const add: UploadChip[] = attachments
+        .filter(a => !known.has(a.fileHash))
+        .map(a => ({
+          id: `file_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          name: a.name,
+          size: a.size,
+          ext: a.ext,
+          fileHash: a.fileHash,
+          status: 'done',
+        }))
+      return add.length > 0 ? [...prev, ...add] : prev
+    })
   }, [])
   const [uploadMenuOpen, setUploadMenuOpen] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -478,6 +554,12 @@ export default function Chat() {
   const { isMobile: isMobileView, setIsOpen: setSidebarOpen, collapsed, setCollapsed } = useSidebarContext()
   const [contextBanner, setContextBanner] = useState<{ type: 'high_water' | 'suggest_new'; usage: ContextUsage } | null>(null)
   const currentRequestIdRef = useRef<string | null>(null)
+  /** 是否有一条已交给服务端、尚未收到 chat.receive 的请求（断线复位判定用） */
+  const serverRequestPendingRef = useRef(false)
+  /** 断线时正等着回复 → 重连（或超时）后需要复位 */
+  const droppedWhilePendingRef = useRef(false)
+  /** 断线复位超时定时器（后端长时间不回时也不让界面永久卡住） */
+  const dropResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   /** 镜像当前消息列表，供 WS 回调内判断「取消生成后会话是否已空」 */
   const messagesStateRef = useRef<DisplayMessage[]>([])
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -488,6 +570,50 @@ export default function Chat() {
   const [hoveredQIdx, setHoveredQIdx] = useState<number | null>(null)
   const [collapsedSearch, setCollapsedSearch] = useState(false)
   const collapsedSearchRef = useRef<HTMLInputElement>(null)
+
+  /**
+   * 断线复位：给「已经发出、但永远收不到回复」的那一轮收尾。
+   *
+   * 为什么必须兜底：WS 断开时请求可能正被服务端处理。服务端检测到
+   * `client_state != CONNECTED` 会按取消处理（不保存 assistant 回复、软删该条 user 提问），
+   * 并且**不会再发 chat.receive**；而 isTyping 只在 chat.receive 里复位，
+   * 不兜底就会永久卡在「AI 正在回复...」，输入框一直禁用。
+   *
+   * 收尾动作：移除本地这条悬空提问 → 文本回填输入框、附件还回待发送区 → 插一条系统消息说明。
+   */
+  const resetDroppedRequest = useCallback((notice: string) => {
+    if (!serverRequestPendingRef.current) return
+    // 已经不在等待（期间切了会话 / 收到过回复）→ 只清标记，绝不把旧会话的问题和附件带到当前会话
+    if (!isTyping) {
+      serverRequestPendingRef.current = false
+      droppedWhilePendingRef.current = false
+      return
+    }
+    serverRequestPendingRef.current = false
+    droppedWhilePendingRef.current = false
+    const rid = currentRequestIdRef.current
+    currentRequestIdRef.current = null
+    setIsTyping(false)
+    useChatStore.setState({ isThinking: false })
+    clearThinking()
+    setShowThinking(false)
+    // 服务端已软删这条提问：本地也移除，并把问题文本/附件还回输入区，方便一键重发
+    const pending = rid
+      ? messagesStateRef.current.filter(m => m.requestId === rid)
+      : []
+    const question = pending.find(m => m.role === 'user')?.content
+    if (question) setInput(question)
+    restoreChips(pending.flatMap(m => m.attachments ?? []))
+    setMessages(prev => [
+      ...(rid ? prev.filter(m => m.requestId !== rid) : prev),
+      {
+        id: generateId(),
+        role: 'system',
+        content: notice,
+        timestamp: new Date(),
+      },
+    ])
+  }, [clearThinking, isTyping, restoreChips])
 
   // 提取所有用户提问用于导航标记
   const questions = useMemo(() => {
@@ -617,6 +743,38 @@ export default function Chat() {
     setWsReady(isConnected)
   }, [isConnected])
 
+  // 断线 → 在途请求不会再有回复：重连成功或 10s 超时后复位，避免永久卡在「AI 正在回复...」
+  useEffect(() => {
+    const notice = '网络连接已中断，本次回答未收到，请重新发送'
+    if (status === 'connected') {
+      if (dropResetTimerRef.current) {
+        clearTimeout(dropResetTimerRef.current)
+        dropResetTimerRef.current = null
+      }
+      // 重连成功：旧连接上的请求已经不存在，立即收尾
+      if (droppedWhilePendingRef.current) resetDroppedRequest(notice)
+      return
+    }
+    // 未连接：只有"确实有一条请求在途"才需要兜底（本地 mock 回复不算）
+    if (!isTyping || !serverRequestPendingRef.current) return
+    droppedWhilePendingRef.current = true
+    if (!dropResetTimerRef.current) {
+      dropResetTimerRef.current = setTimeout(() => {
+        dropResetTimerRef.current = null
+        resetDroppedRequest(notice)
+      }, 10_000)
+    }
+  }, [status, isTyping, resetDroppedRequest])
+
+  // 卸载时清掉断线复位定时器
+  useEffect(
+    () => () => {
+      if (dropResetTimerRef.current) clearTimeout(dropResetTimerRef.current)
+      dropResetTimerRef.current = null
+    },
+    [],
+  )
+
   // 页面加载时获取模式列表（已加载则复用 store 缓存，不再重复请求）
   useEffect(() => {
     if (!modesLoaded) loadModes()
@@ -636,6 +794,8 @@ export default function Chat() {
       if (msg.event === 'chat.receive' && msg.code === 3001) {
         setIsTyping(false)
         currentRequestIdRef.current = null
+        serverRequestPendingRef.current = false
+        droppedWhilePendingRef.current = false
         useChatStore.setState({ isThinking: false })
         const data = msg.data as {
           reply?: string
@@ -643,6 +803,8 @@ export default function Chat() {
           context_usage?: ContextUsage
           instruction_sets?: InstructionSetItem[]
           cancelled?: boolean
+          /** D22：本轮未被处理的文件与原因（部分失败时后端不短路，随成功响应回报） */
+          failed_files?: { file_id?: string; reason?: string }[]
         } | null
 
         // 用户取消生成：后端已删除该组问答（未落库部分回复、软删用户提问）
@@ -656,6 +818,13 @@ export default function Chat() {
             m => m.requestId !== msg.request_id,
           )
           setMessages(next)
+          // 取消 = 该组问答被后端软删，文件正文也不会留在历史里。
+          // 把这一轮已发出的附件放回待发送区，用户可直接重问，不必重新上传。
+          restoreChips(
+            messagesStateRef.current
+              .filter(m => m.requestId === msg.request_id)
+              .flatMap(m => m.attachments ?? []),
+          )
           // 第一次问答即取消 → 会话已空，复位到欢迎页。
           // 清空 session_id，避免下一次发送带着失效 session_id 把已删除的会话复活
           if (next.length === 0) {
@@ -688,6 +857,22 @@ export default function Chat() {
         if (instructionSets && instructionSets.length > 0 && newSessionId) {
           setInstructionSets(newSessionId, instructionSets)
         }
+        // 本轮有文件没处理成功（如 TTL 过期 / 解析失败）→ 逐条提示。
+        // 后端只回 file_id + reason，文件名就从刚发出的那条消息快照里反查。
+        const failedFiles = Array.isArray(data?.failed_files) ? data.failed_files : []
+        if (failedFiles.length > 0) {
+          const sentAttachments =
+            [...messagesStateRef.current]
+              .reverse()
+              .find(m => m.role === 'user' && m.attachments?.length)?.attachments ?? []
+          failedFiles.forEach(f => {
+            const fileHash = String(f.file_id ?? '')
+            const name =
+              sentAttachments.find(a => a.fileHash === fileHash)?.name
+              ?? `文件 ${fileHash.slice(0, 8)}…`
+            toast.error(`文件「${name}」未能处理：${f.reason || '未知原因'}`, { duration: 6000 })
+          })
+        }
         setMessages(prev => [
           ...prev,
           {
@@ -713,6 +898,8 @@ export default function Chat() {
       // 聊天回复 — 失败
       if (msg.event === 'chat.receive' && msg.code !== 3001) {
         setIsTyping(false)
+        serverRequestPendingRef.current = false
+        droppedWhilePendingRef.current = false
         useChatStore.setState({ isThinking: false })
         setMessages(prev => [
           ...prev,
@@ -799,6 +986,7 @@ export default function Chat() {
     setSessionId,
     refreshSessionIds,
     upsertLocalSession,
+    restoreChips,
   ])
 
   // 自动滚动到底部
@@ -833,6 +1021,9 @@ export default function Chat() {
       clearThinking()
       setShowThinking(false)
       setSessionId('')
+      // 待发送文件属于上一个会话的上下文：新建对话必须一并丢弃，
+      // 否则 file_id 会被带进新 session（服务端按 {session_id}/{file_id} 重新解析）
+      setFileChips([])
       send('chat.start', {})
     }
   }, [newChatFlag, send, setSessionId, clearThinking])
@@ -849,6 +1040,23 @@ export default function Chat() {
     setSessionId(selectedSessionId)
     setIsTyping(false)
   }, [selectedSessionId, historyMessages, setSessionId, clearThinking, instructionSetsBySession])
+
+  // 切换会话 → 丢弃上一个会话的待发送附件
+  //
+  // file_id 是**会话级**的：服务端解析缓存/归档目录都挂在 {session_id}/{file_id} 下。
+  // 把上一个会话的 chip 带进新会话，会以新 session 重新解析（缓存不命中），
+  // 而上传暂存只有 1h TTL，过期后只会拿到 failed_files("文件不存在或已失效")。
+  // 放在独立 effect 里（只依赖 selectedSessionId），避免指令集/历史刷新时误清草稿。
+  useEffect(() => {
+    // 首次挂载不算切换（此时本就没有 chip，也不该清空用户刚选好的文件）
+    if (prevSelectedSessionRef.current === undefined) {
+      prevSelectedSessionRef.current = selectedSessionId
+      return
+    }
+    if (prevSelectedSessionRef.current === selectedSessionId) return
+    prevSelectedSessionRef.current = selectedSessionId
+    setFileChips([])
+  }, [selectedSessionId])
 
   const { label, color, icon: StatusIcon } = statusConfig[status]
   const statusLabel = isDegraded ? '连接异常' : label
@@ -919,6 +1127,7 @@ export default function Chat() {
       id: `file_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       name: file.name,
       size: file.size,
+      ext,
       status: 'uploading',
     }
     setFileChips(prev => [...prev, chip])
@@ -947,6 +1156,7 @@ export default function Chat() {
                   status: 'done',
                   name: uploaded.file_name,
                   size: uploaded.size,
+                  ext: uploaded.extension || ext,
                   fileId: uploaded.file_id,
                   fileHash,
                   expiredAt: uploaded.expired_at ?? undefined,
@@ -994,6 +1204,29 @@ export default function Chat() {
     const text = input.trim()
     if (!text || isTyping) return
 
+    // 上传未完成就发送 → file_ids 只取 done 的 chip，文件会被**静默丢弃**（chip 还留着）。
+    // 这里直接拦住，等上传完成（chip 变「已就绪」）再发。
+    if (fileChips.some(c => c.status === 'uploading')) {
+      toast.warning('文件还在上传，请稍候再发送', { duration: 3000 })
+      return
+    }
+    // 上传失败的 chip 同理：不允许静默跳过，先移除（或重新上传）再发。
+    if (fileChips.some(c => c.status === 'error')) {
+      toast.warning('有文件上传失败，请先移除该文件再发送', { duration: 4000 })
+      return
+    }
+
+    // 本轮随消息发出的文件：在**发送这一刻**从待发送 chip 拷一份快照，
+    // 让「输入框草稿」与「已发送附件」彻底解耦（草稿随后清空，附件挂在消息上）。
+    const sendingChips = fileChips.filter(c => c.status === 'done' && c.fileHash)
+    const attachments: ChatAttachment[] = sendingChips.map(c => ({
+      fileHash: c.fileHash as string,
+      name: c.name,
+      size: c.size,
+      ext: c.ext,
+    }))
+    const sendingChipIds = new Set(sendingChips.map(c => c.id))
+
     // 清空上一轮的思考过程和上下文水位
     clearThinking()
     clearContextUsage()
@@ -1007,12 +1240,10 @@ export default function Chat() {
       role: 'user',
       content: text,
       timestamp: new Date(),
+      ...(attachments.length > 0 ? { attachments } : {}),
     }
     setMessages(prev => [...prev, userMsg])
     setInput('')
-    // 文件 chip **保留**：后端按 session_id 缓存解析结果（file_id 级），
-    // 后续每条消息继续携带 file_ids 即可让 AI 就同一文档连续追问，重复发送命中缓存不重复解析。
-    // 需要「脱附件」由用户点 chip 上的移除按钮（会同时清理服务端暂存）。
     setIsTyping(true)
 
     if (wsReady) {
@@ -1024,9 +1255,7 @@ export default function Chat() {
       if (_mode && _mode !== 'default') payload.mode = _mode
       // 已上传成功的文件携带**明文** file_id（64 位 hex）触发后端文件解析链路；
       // 缺省/空数组 = 纯文本提问，后端 step_consume_files 零成本直通
-      const fileIds = fileChips
-        .filter(c => c.status === 'done' && c.fileHash)
-        .map(c => c.fileHash!)
+      const fileIds = attachments.map(a => a.fileHash)
       if (fileIds.length > 0) payload.file_ids = fileIds
       // 新会话首条消息：先把侧边栏行本地插入（标题取本条提问），
       // 避免等待 /chat/sessions 重拉才出现，也不再触发 1+2N 全量刷新
@@ -1034,22 +1263,41 @@ export default function Chat() {
         upsertLocalSession(sessionId, truncateTitle(text))
       }
       // 发送并捕获返回的 request_id，关联到刚添加的用户消息
+      // 标记"已交给服务端、还没收到 chat.receive"：断线兜底（resetDroppedRequest）据此判断是否存在悬空请求
+      serverRequestPendingRef.current = true
       send('chat.send', payload).then(sentMsg => {
         const rid = sentMsg?.request_id
-        if (rid) {
-          currentRequestIdRef.current = rid
-          setMessages(prev => {
-            const msgs = [...prev]
-            const last = msgs[msgs.length - 1]
-            if (last?.role === 'user' && !last.requestId) {
-              msgs[msgs.length - 1] = { ...last, requestId: rid }
-            }
-            return msgs
-          })
+        if (!rid) {
+          // 没有 request_id = 消息并未真正发出（WS 刚好断开 / 加密失败）：
+          // 回滚本条提问，待发送文件原样保留，让用户重试，避免「看着发出去了其实没有」
+          serverRequestPendingRef.current = false
+          setMessages(prev => prev.filter(m => m.id !== userMsg.id))
+          setIsTyping(false)
+          useChatStore.setState({ isThinking: false })
+          toast.error('消息发送失败，请重试')
+          return
+        }
+        currentRequestIdRef.current = rid
+        setMessages(prev => {
+          const msgs = [...prev]
+          const last = msgs[msgs.length - 1]
+          if (last?.role === 'user' && !last.requestId) {
+            msgs[msgs.length - 1] = { ...last, requestId: rid }
+          }
+          return msgs
+        })
+        // 真正发出去了：清空本轮已发送的 chip。
+        // 后续追问仍能引用该文档——服务端已把文件正文拼进本条 user 消息并落库，
+        // build_context 从历史里就能读到，无需每轮重复携带 file_ids。
+        if (sendingChipIds.size > 0) {
+          setFileChips(prev => prev.filter(c => !sendingChipIds.has(c.id)))
         }
       })
     } else {
-      // WS 未连接，使用兜底回复
+      // WS 未连接，使用兜底回复（本地 mock 也视为本轮已发出 → 同样清空待发送区）
+      if (sendingChipIds.size > 0) {
+        setFileChips(prev => prev.filter(c => !sendingChipIds.has(c.id)))
+      }
       setTimeout(() => {
         const response =
           fallbackResponses[
